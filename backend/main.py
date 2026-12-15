@@ -1,7 +1,10 @@
 import os
 import re
-import base64
 import io
+import json
+import uuid
+import base64
+import traceback
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -10,27 +13,23 @@ from fastapi import (
     HTTPException,
     UploadFile,
     File,
-    Form
+    Form,
+    Header,
+    Depends,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from groq import Groq
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
+import firebase_admin
+from firebase_admin import credentials, auth as firebase_auth
 
-# Load environment variables
+# Load environment variables first
 load_dotenv()
 
 from supabase_client import supabase
 from location_router import router as location_router
-
-import json
-import uuid
-
-import firebase_admin
-from firebase_admin import credentials, auth as firebase_auth
-from fastapi import Header
-from fastapi import Depends
 from medical_routes import router as medical_router
 
 
@@ -41,12 +40,8 @@ from medical_routes import router as medical_router
 app = FastAPI(
     title="CareBridge AI API",
     description="Healthcare assistance and accident guidance prototype",
-    version="2.0.0"
+    version="2.0.0",
 )
-
-app.include_router(medical_router)
-
-from fastapi.middleware.cors import CORSMiddleware
 
 
 # ==========================================
@@ -57,23 +52,19 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 
 TEXT_MODEL = os.getenv(
     "GROQ_TEXT_MODEL",
-    "openai/gpt-oss-120b"
+    "openai/gpt-oss-120b",
 )
 
 VISION_MODEL = os.getenv(
     "GROQ_VISION_MODEL",
-    "qwen/qwen3.8-27b"
+    "qwen/qwen3.8-27b",
 )
 
-groq_client = (
-    Groq(api_key=GROQ_API_KEY)
-    if GROQ_API_KEY
-    else None
-)
+groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 
 # ==========================================
-# FIREBASE ADMIN CONFIGURATION
+# 3. FIREBASE ADMIN CONFIGURATION
 # ==========================================
 
 firebase_admin_initialized = False
@@ -81,8 +72,8 @@ firebase_admin_initialized = False
 try:
     firebase_credentials_json = os.getenv(
         "FIREBASE_SERVICE_ACCOUNT_JSON",
-        ""
-    )
+        "",
+    ).strip()
 
     if not firebase_credentials_json:
         raise ValueError("Firebase credentials are missing")
@@ -103,21 +94,20 @@ except Exception as error:
 
 
 # ==========================================
-# FIREBASE TOKEN VERIFICATION
+# 4. FIREBASE TOKEN VERIFICATION
 # ==========================================
 
 def verify_firebase_user(authorization: Optional[str] = Header(None)):
-
     if not firebase_admin_initialized:
         raise HTTPException(
             status_code=503,
-            detail="Firebase authentication is not configured."
+            detail="Firebase authentication is not configured.",
         )
 
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=401,
-            detail="Authentication token is required."
+            detail="Authentication token is required.",
         )
 
     token = authorization.split(" ", 1)[1].strip()
@@ -125,7 +115,7 @@ def verify_firebase_user(authorization: Optional[str] = Header(None)):
     if not token:
         raise HTTPException(
             status_code=401,
-            detail="Invalid authentication token."
+            detail="Invalid authentication token.",
         )
 
     try:
@@ -135,14 +125,12 @@ def verify_firebase_user(authorization: Optional[str] = Header(None)):
     except Exception:
         raise HTTPException(
             status_code=401,
-            detail="Authentication failed. Please log in again."
+            detail="Authentication failed. Please log in again.",
         )
 
 
-
-
 # ==========================================
-# 3. CORS CONFIGURATION
+# 5. CORS & ROUTERS CONFIGURATION
 # ==========================================
 
 default_origins = [
@@ -157,9 +145,7 @@ extra_origins = [
     if origin.strip()
 ]
 
-allowed_origins = list(
-    dict.fromkeys(default_origins + extra_origins)
-)
+allowed_origins = list(dict.fromkeys(default_origins + extra_origins))
 
 app.add_middleware(
     CORSMiddleware,
@@ -169,27 +155,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-
-# ==========================================
-# 4. REGISTER EXISTING LOCATION ROUTER
-# ==========================================
-
+app.include_router(medical_router)
 app.include_router(location_router)
 
 
 # ==========================================
-# 5. HEALTH REQUEST MODEL
+# 6. REQUEST MODELS
 # ==========================================
 
 class HealthRequest(BaseModel):
     concern: str = Field(min_length=8, max_length=2000)
     age_band: str = "Adult"
     duration: str = "Today"
-    
 
-# ==========================================
-# CHATBOT REQUEST MODEL
-# ==========================================
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
@@ -197,7 +175,7 @@ class ChatRequest(BaseModel):
 
 
 # ==========================================
-# 6. EMERGENCY DETECTION
+# 7. EMERGENCY DETECTION
 # ==========================================
 
 WARNING_TERMS = [
@@ -217,7 +195,7 @@ WARNING_TERMS = [
     "suicide attempt",
     "severe allergic reaction",
     "face drooping",
-    "slurred speech"
+    "slurred speech",
 ]
 
 ACCIDENT_WARNING_TERMS = [
@@ -236,17 +214,14 @@ ACCIDENT_WARNING_TERMS = [
     "spinal injury",
     "amputation",
     "crushed",
-    "severe burn"
+    "severe burn",
 ]
 
 
-
 def detect_emergency(text: str, terms: list):
-
     normalized = text.lower()
 
     for term in terms:
-
         position = normalized.find(term)
 
         if position == -1:
@@ -256,7 +231,7 @@ def detect_emergency(text: str, terms: list):
 
         if re.search(
             r"\b(no|not|without|denies|denied)\s+(?:any\s+)?$",
-            prefix
+            prefix,
         ):
             continue
 
@@ -266,7 +241,6 @@ def detect_emergency(text: str, terms: list):
 
 
 def emergency_response():
-
     return {
         "level": "emergency",
         "emergency": True,
@@ -281,52 +255,47 @@ def emergency_response():
         ),
         "disclaimer": (
             "This is an automated safety warning, not a medical diagnosis."
-        )
+        ),
     }
 
 
 # ==========================================
-# 7. GROQ AI FUNCTION
+# 8. GROQ AI FUNCTION
 # ==========================================
 
 def generate_ai_response(messages, use_vision=False):
-
     if groq_client is None:
         raise HTTPException(
             status_code=503,
-            detail="Groq API key is not configured."
+            detail="Groq API key is not configured.",
         )
 
     model = VISION_MODEL if use_vision else TEXT_MODEL
 
     try:
-
         completion = groq_client.chat.completions.create(
             model=model,
             messages=messages,
             temperature=0.2,
-            max_completion_tokens=1500
+            max_completion_tokens=1500,
         )
 
         return completion.choices[0].message.content
 
     except Exception as error:
-
         print("Groq API Error:", str(error))
-
         raise HTTPException(
             status_code=502,
-            detail="AI service is temporarily unavailable. Please try again."
+            detail=f"AI service error: {str(error)}",
         )
 
 
 # ==========================================
-# 8. HOME API
+# 9. HOME & HEALTH CHECK APIs
 # ==========================================
 
 @app.get("/")
 def home():
-
     return {
         "message": "CareBridge AI backend running",
         "status": "success",
@@ -335,32 +304,27 @@ def home():
             "Health Assessment",
             "Accident Assistance",
             "AI Image Analysis",
-            "Location Services"
-        ]
+            "Location Services",
+        ],
     }
 
-
-# ==========================================
-# 9. HEALTH CHECK API
-# ==========================================
 
 @app.get("/api/health")
 def health():
-
     return {
         "status": "ok",
         "message": "CareBridge AI API is healthy",
-        "ai_configured": groq_client is not None
+        "ai_configured": groq_client is not None,
+        "firebase_configured": firebase_admin_initialized,
     }
 
 
 # ==========================================
-# 10. EXISTING HEALTH ASSESSMENT API
+# 10. HEALTH ASSESSMENT API
 # ==========================================
 
 @app.post("/api/assess")
 def assess(data: HealthRequest):
-
     if detect_emergency(data.concern, WARNING_TERMS):
         return emergency_response()
 
@@ -399,14 +363,8 @@ def assess(data: HealthRequest):
     """
 
     messages = [
-        {
-            "role": "system",
-            "content": system_prompt
-        },
-        {
-            "role": "user",
-            "content": user_message
-        }
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message},
     ]
 
     result = generate_ai_response(messages)
@@ -418,11 +376,12 @@ def assess(data: HealthRequest):
         "disclaimer": (
             "AI-generated educational information is not a diagnosis "
             "or substitute for professional medical care."
-        )
+        ),
     }
 
+
 # ==========================================
-# CHATBOT SYSTEM PROMPT
+# 11. CHATBOT SYSTEM PROMPT
 # ==========================================
 
 CHATBOT_SYSTEM_PROMPT = """
@@ -469,79 +428,65 @@ for a qualified healthcare professional.
 """
 
 
-
 # ==========================================
-# 11. ACCIDENT IMAGE PROCESSING
+# 12. ACCIDENT IMAGE PROCESSING
 # ==========================================
 
 MAX_IMAGE_SIZE = 5 * 1024 * 1024
 
 
 async def process_uploaded_image(photo: UploadFile):
-
     if not photo.content_type or not photo.content_type.startswith("image/"):
         raise HTTPException(
             status_code=400,
-            detail="Please upload a valid image."
+            detail="Please upload a valid image.",
         )
 
     image_bytes = await photo.read(MAX_IMAGE_SIZE + 1)
 
     if len(image_bytes) > MAX_IMAGE_SIZE:
-
         raise HTTPException(
             status_code=413,
-            detail="Image size must be less than 5 MB."
+            detail="Image size must be less than 5 MB.",
         )
 
     if not image_bytes:
-
         raise HTTPException(
             status_code=400,
-            detail="Uploaded image is empty."
+            detail="Uploaded image is empty.",
         )
 
     try:
-
         image = Image.open(io.BytesIO(image_bytes))
-
         image.verify()
 
         image = Image.open(io.BytesIO(image_bytes))
-
         image = image.convert("RGB")
-
         image.thumbnail((1600, 1600))
 
         output = io.BytesIO()
-
         image.save(
             output,
             format="JPEG",
             quality=85,
-            optimize=True
+            optimize=True,
         )
 
-        encoded_image = base64.b64encode(
-            output.getvalue()
-        ).decode("utf-8")
-
+        encoded_image = base64.b64encode(output.getvalue()).decode("utf-8")
         return f"data:image/jpeg;base64,{encoded_image}"
 
     except Exception:
-
         raise HTTPException(
             status_code=400,
-            detail="Invalid or unsupported image. Upload JPG, PNG or WEBP."
+            detail="Invalid or unsupported image. Upload JPG, PNG or WEBP.",
         )
 
     finally:
-
         await photo.close()
 
 
 # ==========================================
-# 12. ACCIDENT ASSISTANCE SYSTEM PROMPT
+# 13. ACCIDENT ASSISTANCE SYSTEM PROMPT & API
 # ==========================================
 
 ACCIDENT_SYSTEM_PROMPT = """
@@ -596,54 +541,33 @@ Do not make a final diagnosis.
 """
 
 
-# ==========================================
-# 13. ACCIDENT & EMERGENCY ASSISTANCE API
-# ==========================================
-
 @app.post("/api/accident-assist")
 async def accident_assist(
-
     patient_category: str = Form(...),
-
     accident_time: str = Form(...),
-
     accident_type: str = Form(...),
-
     description: str = Form(...),
-
     language: str = Form("English"),
-
     emergency_signs: str = Form(""),
-
     consent_to_ai_processing: bool = Form(False),
-
-    photo: Optional[UploadFile] = File(None)
-
+    photo: Optional[UploadFile] = File(None),
 ):
-
-    # Require explicit consent
-
     if not consent_to_ai_processing:
-
         raise HTTPException(
             status_code=400,
-            detail="Please provide consent before using AI assessment."
+            detail="Please provide consent before using AI assessment.",
         )
 
-    # Validate input lengths
-
     if len(description.strip()) < 5:
-
         raise HTTPException(
             status_code=400,
-            detail="Please describe the accident."
+            detail="Please describe the accident.",
         )
 
     if len(description) > 2000:
-
         raise HTTPException(
             status_code=400,
-            detail="Description is too long."
+            detail="Description is too long.",
         )
 
     valid_categories = [
@@ -652,14 +576,13 @@ async def accident_assist(
         "Adolescent",
         "Adult",
         "Older Adult",
-        "Unknown"
+        "Unknown",
     ]
 
     if patient_category not in valid_categories:
-
         raise HTTPException(
             status_code=400,
-            detail="Invalid patient age category."
+            detail="Invalid patient age category.",
         )
 
     valid_times = [
@@ -669,51 +592,37 @@ async def accident_assist(
         "Yesterday",
         "2 days ago",
         "3-7 days ago",
-        "More than a week ago"
+        "More than a week ago",
     ]
 
     if accident_time not in valid_times:
-
         raise HTTPException(
             status_code=400,
-            detail="Invalid accident time."
+            detail="Invalid accident time.",
         )
 
     if len(accident_type) > 100 or len(language) > 40:
-
         raise HTTPException(
             status_code=400,
-            detail="Invalid accident information."
+            detail="Invalid accident information.",
         )
 
     if len(emergency_signs) > 1000:
-
         raise HTTPException(
             status_code=400,
-            detail="Emergency information is too long."
+            detail="Emergency information is too long.",
         )
 
-    # Emergency screening BEFORE image analysis
+    combined_text = description + " " + emergency_signs
 
-    combined_text = (
-        description + " " + emergency_signs
-    )
-
-    if detect_emergency(
-        combined_text,
-        ACCIDENT_WARNING_TERMS
-    ):
-
+    if detect_emergency(combined_text, ACCIDENT_WARNING_TERMS):
         return emergency_response()
 
     if groq_client is None:
-
         raise HTTPException(
             status_code=503,
-            detail="Groq API key is not configured."
+            detail="Groq API key is not configured.",
         )
-
-    # Prepare patient information
 
     patient_information = f"""
     PATIENT AGE CATEGORY: {patient_category}
@@ -732,25 +641,12 @@ async def accident_assist(
     when immediate professional medical attention is needed.
     """
 
-    # Prepare AI messages
-
-    messages = [
-        {
-            "role": "system",
-            "content": ACCIDENT_SYSTEM_PROMPT
-        }
-    ]
-
+    messages = [{"role": "system", "content": ACCIDENT_SYSTEM_PROMPT}]
     use_vision = False
 
-    # Optional photo processing
-
     if photo is not None:
-
         image_data = await process_uploaded_image(photo)
-
         use_vision = True
-
         messages.append({
             "role": "user",
             "content": [
@@ -758,34 +654,27 @@ async def accident_assist(
                     "type": "text",
                     "text": (
                         patient_information
-                        + "\n\n"
-                        + "Examine the supplied image only for visible "
-                        + "observations. Explain limitations and provide "
-                        + "safe first-aid guidance. Do not diagnose."
-                    )
+                        + "\n\nExamine the supplied image only for visible "
+                        "observations. Explain limitations and provide "
+                        "safe first-aid guidance. Do not diagnose."
+                    ),
                 },
                 {
                     "type": "image_url",
-                    "image_url": {
-                        "url": image_data
-                    }
-                }
-            ]
+                    "image_url": {"url": image_data},
+                },
+            ],
         })
-
     else:
-
         messages.append({
             "role": "user",
-            "content": patient_information
+            "content": patient_information,
         })
-
-    # Call Groq AI
 
     result = await run_in_threadpool(
         generate_ai_response,
         messages,
-        use_vision
+        use_vision,
     )
 
     return {
@@ -801,7 +690,7 @@ async def accident_assist(
             "This is AI-generated first-aid information, not a diagnosis. "
             "A photograph cannot rule out serious injury. Seek professional "
             "medical assessment, especially after significant accidents."
-        )
+        ),
     }
 
 
@@ -811,33 +700,31 @@ async def accident_assist(
 
 @app.get("/database-status")
 def database_status():
-
     try:
-
-        supabase.table(
-            "chat_history"
-        ).select("id").limit(1).execute()
+        supabase.table("chat_history").select(
+            "id,firebase_uid,conversation_id,title,user_message,assistant_response,created_at"
+        ).limit(1).execute()
 
         return {
             "status": "success",
-            "message": "CareBridge AI database connected"
+            "message": "CareBridge AI database and all chat_history columns connected",
         }
 
     except Exception as error:
-
-        print("Supabase Database Error:", error)
+        print("Supabase Database Error:", str(error))
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=503,
-            detail="Database connection failed"
+            detail=f"Database connection/schema failed: {str(error)}",
         )
 
+
 # ==========================================
-# CAREBRIDGE AI CHATBOT API
+# 15. CAREBRIDGE AI CHATBOT API
 # ==========================================
 
-def get_chat_rows(user_id, conversation_id):
-
+def get_chat_rows(user_id: str, conversation_id: str):
     response = (
         supabase.table("chat_history")
         .select("*")
@@ -851,46 +738,39 @@ def get_chat_rows(user_id, conversation_id):
     return response.data or []
 
 
-# ==========================================
-# 1. SEND CHAT MESSAGE
-# ==========================================
-
 @app.post("/api/chat")
 async def chat(
     data: ChatRequest,
-    user_id: str = Depends(verify_firebase_user)
+    user_id: str = Depends(verify_firebase_user),
 ):
-
     message = data.message.strip()
 
     if not message:
         raise HTTPException(
             status_code=400,
-            detail="Message cannot be empty."
+            detail="Message cannot be empty.",
         )
 
     try:
-
         if data.conversation_id:
             try:
-                conversation_id = str(
-                    uuid.UUID(data.conversation_id)
-                )
+                conversation_id = str(uuid.UUID(data.conversation_id))
             except ValueError:
                 raise HTTPException(
                     status_code=400,
-                    detail="Invalid conversation ID."
+                    detail="Invalid conversation ID.",
                 )
 
-            previous_rows = get_chat_rows(
+            previous_rows = await run_in_threadpool(
+                get_chat_rows,
                 user_id,
-                conversation_id
+                conversation_id,
             )
 
             if not previous_rows:
                 raise HTTPException(
                     status_code=404,
-                    detail="Conversation not found."
+                    detail="Conversation not found.",
                 )
 
             title = previous_rows[0].get("title") or message[:60]
@@ -898,61 +778,59 @@ async def chat(
         else:
             conversation_id = str(uuid.uuid4())
             title = message[:60]
+            previous_rows = []
 
         if detect_emergency(message, WARNING_TERMS):
             ai_response = emergency_response()["message"]
         else:
-
-            previous_rows = get_chat_rows(
-                user_id,
-                conversation_id
-            ) if data.conversation_id else []
-
             messages = [
                 {
                     "role": "system",
-                    "content": CHATBOT_SYSTEM_PROMPT
+                    "content": CHATBOT_SYSTEM_PROMPT,
                 }
             ]
 
             for row in previous_rows[-10:]:
-
                 if row.get("user_message"):
                     messages.append({
                         "role": "user",
-                        "content": row["user_message"]
+                        "content": row["user_message"],
                     })
 
                 if row.get("assistant_response"):
                     messages.append({
                         "role": "assistant",
-                        "content": row["assistant_response"]
+                        "content": row["assistant_response"],
                     })
 
             messages.append({
                 "role": "user",
-                "content": message
+                "content": message,
             })
 
             ai_response = await run_in_threadpool(
                 generate_ai_response,
-                messages
+                messages,
             )
 
-        supabase.table("chat_history").insert({
-            "firebase_uid": user_id,
-            "conversation_id": conversation_id,
-            "title": title,
-            "user_message": message,
-            "assistant_response": ai_response
-        }).execute()
+        await run_in_threadpool(
+            lambda: supabase.table("chat_history")
+            .insert({
+                "firebase_uid": user_id,
+                "conversation_id": conversation_id,
+                "title": title,
+                "user_message": message,
+                "assistant_response": ai_response,
+            })
+            .execute()
+        )
 
         return {
             "status": "success",
             "conversation_id": conversation_id,
             "title": title,
             "message": message,
-            "response": ai_response
+            "response": ai_response,
         }
 
     except HTTPException:
@@ -960,29 +838,22 @@ async def chat(
 
     except Exception as error:
         print("Chat API error:", str(error))
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to process chat message."
+            detail=f"Unable to process chat message: {str(error)}",
         )
 
 
-# ==========================================
-# 2. GET SAVED CHAT HISTORY
-# ==========================================
-
 @app.get("/api/chat/history")
 def chat_history(
-    user_id: str = Depends(verify_firebase_user)
+    user_id: str = Depends(verify_firebase_user),
 ):
-
     try:
-
         response = (
             supabase.table("chat_history")
-            .select(
-                "conversation_id,title,user_message,created_at"
-            )
+            .select("conversation_id,title,user_message,created_at")
             .eq("firebase_uid", user_id)
             .order("created_at", desc=True)
             .limit(500)
@@ -992,80 +863,68 @@ def chat_history(
         conversations = {}
 
         for row in response.data or []:
-
             conversation_id = row.get("conversation_id")
 
             if not conversation_id:
                 continue
 
             if conversation_id not in conversations:
-
                 conversations[conversation_id] = {
                     "conversation_id": conversation_id,
                     "title": row.get("title") or "New conversation",
-                    "created_at": row.get("created_at")
+                    "created_at": row.get("created_at"),
                 }
 
         return {
             "status": "success",
-            "conversations": list(conversations.values())
+            "conversations": list(conversations.values()),
         }
 
     except Exception as error:
         print("Chat history error:", str(error))
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to retrieve chat history."
+            detail=f"Unable to retrieve chat history: {str(error)}",
         )
 
-
-# ==========================================
-# 3. OPEN PREVIOUS CONVERSATION
-# ==========================================
 
 @app.get("/api/chat/{conversation_id}")
 def get_conversation(
     conversation_id: str,
-    user_id: str = Depends(verify_firebase_user)
+    user_id: str = Depends(verify_firebase_user),
 ):
-
     try:
-
         conversation_id = str(uuid.UUID(conversation_id))
-
-        rows = get_chat_rows(
-            user_id,
-            conversation_id
-        )
+        rows = get_chat_rows(user_id, conversation_id)
 
         if not rows:
             raise HTTPException(
                 status_code=404,
-                detail="Conversation not found."
+                detail="Conversation not found.",
             )
 
         messages = []
 
         for row in rows:
-
             messages.append({
                 "role": "user",
                 "content": row["user_message"],
-                "created_at": row.get("created_at")
+                "created_at": row.get("created_at"),
             })
 
             messages.append({
                 "role": "assistant",
                 "content": row["assistant_response"],
-                "created_at": row.get("created_at")
+                "created_at": row.get("created_at"),
             })
 
         return {
             "status": "success",
             "conversation_id": conversation_id,
             "title": rows[0].get("title") or "New conversation",
-            "messages": messages
+            "messages": messages,
         }
 
     except HTTPException:
@@ -1074,52 +933,45 @@ def get_conversation(
     except ValueError:
         raise HTTPException(
             status_code=400,
-            detail="Invalid conversation ID."
+            detail="Invalid conversation ID.",
         )
 
     except Exception as error:
         print("Conversation retrieval error:", str(error))
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to retrieve conversation."
+            detail=f"Unable to retrieve conversation: {str(error)}",
         )
 
-
-# ==========================================
-# 4. DELETE CONVERSATION
-# ==========================================
 
 @app.delete("/api/chat/{conversation_id}")
 def delete_conversation(
     conversation_id: str,
-    user_id: str = Depends(verify_firebase_user)
+    user_id: str = Depends(verify_firebase_user),
 ):
-
     try:
-
         conversation_id = str(uuid.UUID(conversation_id))
-
-        existing = get_chat_rows(
-            user_id,
-            conversation_id
-        )
+        existing = get_chat_rows(user_id, conversation_id)
 
         if not existing:
             raise HTTPException(
                 status_code=404,
-                detail="Conversation not found."
+                detail="Conversation not found.",
             )
 
-        supabase.table("chat_history").delete().eq(
-            "firebase_uid", user_id
-        ).eq(
-            "conversation_id", conversation_id
-        ).execute()
+        (
+            supabase.table("chat_history")
+            .delete()
+            .eq("firebase_uid", user_id)
+            .eq("conversation_id", conversation_id)
+            .execute()
+        )
 
         return {
             "status": "success",
-            "message": "Conversation deleted successfully."
+            "message": "Conversation deleted successfully.",
         }
 
     except HTTPException:
@@ -1128,14 +980,14 @@ def delete_conversation(
     except ValueError:
         raise HTTPException(
             status_code=400,
-            detail="Invalid conversation ID."
+            detail="Invalid conversation ID.",
         )
 
     except Exception as error:
         print("Conversation deletion error:", str(error))
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
-            detail="Unable to delete conversation."
+            detail=f"Unable to delete conversation: {str(error)}",
         )
-
