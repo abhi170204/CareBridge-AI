@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { signOut, onAuthStateChanged } from "firebase/auth";
 import { LogOut } from "lucide-react";
 import { auth } from "./firebase";
-import "./styles.css";
+import "./src/styles.css";
 
 function Navbar() {
   const [user, setUser] = useState(null);
